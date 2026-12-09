@@ -129,6 +129,7 @@ public class DynamicConfigJsonModule implements GsonModule {
         Duration.class,
         DynamicConfigService.class,
         License.class,
+        MultiSettingNomadChange.class,
         NodeContext.class,
         NomadChangeInfo.class,
         NomadChangeInfo[].class,

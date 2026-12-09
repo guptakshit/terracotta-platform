@@ -40,6 +40,14 @@ public enum Requirement {
   NODE_RESTART,
 
   /**
+   * Setting change is validated against the targeted node's own machine (i.e. a path that must be readable and writable).
+   * Relay nodes are not part of the Nomad transaction, so the relay nodes targeted by such a change are asked to
+   * validate it before the change is committed, otherwise they could fail to restart with the synced configuration.
+   * APPLY TO NODE SETTING ONLY
+   */
+  NODE_LOCAL_VALIDATION,
+
+  /**
    * A setting that must be eagerly resolved (placeholders) on server-side as soon as possible before any configuration parsing.
    * Settings requiring that are those used to identify nodes such as hostname and port.
    */

@@ -20,6 +20,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.terracotta.dynamic_config.api.model.NodeContext;
 import org.terracotta.dynamic_config.api.model.nomad.ClusterActivationNomadChange;
+import org.terracotta.dynamic_config.api.model.nomad.DynamicConfigNomadChange;
 import org.terracotta.dynamic_config.api.model.nomad.FormatUpgradeNomadChange;
 import org.terracotta.dynamic_config.api.model.nomad.LockConfigNomadChange;
 import org.terracotta.dynamic_config.api.model.nomad.NodeAdditionNomadChange;
@@ -59,6 +60,7 @@ import org.terracotta.dynamic_config.server.configuration.service.nomad.processo
 import org.terracotta.json.Json;
 import org.terracotta.nomad.server.NomadException;
 import org.terracotta.nomad.server.NomadServerMode;
+import org.terracotta.nomad.server.PotentialApplicationResult;
 import org.terracotta.nomad.server.UncheckedNomadException;
 import org.terracotta.persistence.sanskrit.SanskritException;
 import org.terracotta.server.Server;
@@ -90,6 +92,7 @@ public class NomadServerManager {
   private volatile NomadConfigurationManager configurationManager;
   private volatile DynamicConfigService dynamicConfigService;
   private volatile TopologyService topologyService;
+  private volatile ConfigChangeApplicator validationChangeApplicator;
 
   public NomadServerManager(IParameterSubstitutor parameterSubstitutor,
                             ConfigChangeHandlerManager configChangeHandlerManager,
@@ -260,6 +263,7 @@ public class NomadServerManager {
         if (nomadServer.getChangeApplicator() != null) {
           LOGGER.debug("setNomad({})", nomadMode);
           nomadServer.setChangeApplicator(null);
+          validationChangeApplicator = null;
         }
         break;
 
@@ -294,6 +298,15 @@ public class NomadServerManager {
                   )
               )
           );
+
+          // same processing chain, but without the lock check: used to validate a change on nodes that are not
+          // part of the Nomad transaction (relay nodes), which do not receive the lock and unlock changes
+          validationChangeApplicator = new ConfigChangeApplicator(
+              nodeContext.getNodeUID(),
+              new MultiSettingNomadChangeProcessor(
+                  nomadPermissionChangeProcessor.then(new ApplicabilityNomadChangeProcessor(getTopologyService(), router))
+              )
+          );
         }
         break;
 
@@ -309,6 +322,22 @@ public class NomadServerManager {
 
   public NomadMode getNomadMode() {
     return nomadServer.getChangeApplicator() == null ? NomadMode.RO : NomadMode.RW;
+  }
+
+  /**
+   * Validates a change against the current committed configuration of this node, like a Nomad prepare would,
+   * but without writing anything and without checking the configuration lock.
+   *
+   * @return empty if the change is accepted, otherwise the rejection reason
+   */
+  public Optional<String> validateChange(DynamicConfigNomadChange change) {
+    ConfigChangeApplicator applicator = this.validationChangeApplicator;
+    if (applicator == null) {
+      throw new IllegalStateException("Unable to validate change: this node is not accepting configuration changes");
+    }
+    NodeContext committed = getConfiguration().orElseThrow(() -> new IllegalStateException("Unable to validate change: this node has no committed configuration"));
+    PotentialApplicationResult<NodeContext> result = applicator.tryApply(committed, change.unwrap());
+    return result.isAllowed() ? Optional.empty() : Optional.of(result.getRejectionReason());
   }
 
   /**

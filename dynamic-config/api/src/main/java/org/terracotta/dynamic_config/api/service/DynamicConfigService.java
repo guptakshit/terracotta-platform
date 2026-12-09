@@ -17,6 +17,7 @@
 package org.terracotta.dynamic_config.api.service;
 
 import org.terracotta.dynamic_config.api.model.Cluster;
+import org.terracotta.dynamic_config.api.model.nomad.DynamicConfigNomadChange;
 
 import java.time.Duration;
 import java.util.Optional;
@@ -96,4 +97,16 @@ public interface DynamicConfigService {
    * Apply the provided nomad changes to this node's append log and update the configurations accordingly.
    */
   void applyChanges(NomadChangeInfo[] nomadChanges, Cluster cluster);
+
+  /**
+   * Validates a configuration change against this node, exactly like a Nomad prepare would, but without writing anything
+   * and without checking the configuration lock.
+   * <p>
+   * This is used for relay nodes, which are not part of the Nomad transaction and only get the change after it is committed,
+   * through a restart and a sync: they must validate the change beforehand so that they are able to restart with it.
+   *
+   * @param change the change to validate
+   * @return empty if the change is accepted by this node, otherwise the reason why it is rejected
+   */
+  Optional<String> validateChange(DynamicConfigNomadChange change);
 }
