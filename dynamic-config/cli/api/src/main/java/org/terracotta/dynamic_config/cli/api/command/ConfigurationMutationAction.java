@@ -29,6 +29,7 @@ import org.terracotta.dynamic_config.api.model.Node;
 import org.terracotta.dynamic_config.api.model.Node.Endpoint;
 import org.terracotta.dynamic_config.api.model.Operation;
 import org.terracotta.dynamic_config.api.model.PropertyHolder;
+import org.terracotta.dynamic_config.api.model.Stripe;
 import org.terracotta.dynamic_config.api.model.UID;
 import org.terracotta.dynamic_config.api.model.nomad.MultiSettingNomadChange;
 import org.terracotta.dynamic_config.api.model.nomad.SettingNomadChange;
@@ -177,9 +178,14 @@ public abstract class ConfigurationMutationAction extends ConfigurationAction {
       // to sync configuration changes during passive sync
       final Collection<Endpoint> onlineRelayNodes = removeRelayNodes(onlineNodes);
 
+      // nodes on which relay is enabled by this change: they are still running as actives or passives
+      // and are restarted automatically to become relays
+      final Collection<Endpoint> nodesBecomingRelay = findNodesBecomingRelay(originalCluster, updatedCluster, onlineNodes.keySet());
+
       // cluster is active, we need to run a nomad change and eventually a restart
       MultiSettingNomadChange changes = getNomadChanges(updatedCluster);
       ensureClusterIsReadyForChange(originalCluster, onlineNodes, requiresAllNodesAlive());
+      ensureActivesBecomingRelayCanFailover(originalCluster, onlineNodes, nodesBecomingRelay);
       validateChangeOnRelayNodes(relayNodesToValidate, onlineRelayNodes, changes);
       output.info("Applying new configuration change(s) to activated nodes: {}", toString(onlineNodes.keySet()));
       runConfigurationChange(originalCluster, updatedCluster, onlineNodes, changes);
@@ -203,6 +209,13 @@ public abstract class ConfigurationMutationAction extends ConfigurationAction {
           onlineRelayNodes,
           Duration.ofMillis(restartDelay.getQuantity(TimeUnit.MILLISECONDS)),
           EnumSet.of(ACTIVE, ACTIVE_RECONNECTING, PASSIVE, RELAY));
+      }
+      if (!nodesBecomingRelay.isEmpty()) {
+        // restarted regardless of -auto-restart, otherwise they would keep running as actives or passives with relay enabled.
+        // They are excluded from the restarts below so that they are not restarted twice.
+        nodesBecomingRelay.forEach(onlineNodes::remove);
+        nodesBecomingRelay.stream().map(Endpoint::getNodeName).forEach(nodesRequiringRestart::remove);
+        restartNodesForRelayConversion(nodesBecomingRelay);
       }
       // do we need to restart to apply the changes ?
       if (isConvertedToReplica(originalCluster, updatedCluster)) {
@@ -419,6 +432,60 @@ public abstract class ConfigurationMutationAction extends ConfigurationAction {
       "If any node fails to restart, it will continue running with its previous configuration until restarted. " +
       "Please verify the node status or restart manually.", toString(endpoints));
     restartNodes(endpoints, EnumSet.of(REPLICA_START, REPLICA, REPLICA_SUSPENDED, DIAGNOSTIC));
+  }
+
+  /**
+   * @return the online nodes that are relays in the updated cluster but were not in the original cluster
+   */
+  private Collection<Endpoint> findNodesBecomingRelay(Cluster originalCluster, Cluster updatedCluster, Collection<Endpoint> onlineEndpoints) {
+    Set<String> names = updatedCluster.getNodes().stream()
+      .filter(DisasterRecoveryMode::isRelay)
+      .filter(node -> originalCluster.getNode(node.getUID()).map(n -> !DisasterRecoveryMode.isRelay(n)).orElse(false))
+      .map(Node::getName)
+      .collect(Collectors.toSet());
+    return onlineEndpoints.stream().filter(endpoint -> names.contains(endpoint.getNodeName())).collect(toList());
+  }
+
+  /**
+   * An active node on which relay is enabled fails over when it restarts, so its stripe must have an online passive
+   * that stays non-relay to take over. The cluster validator only ensures such a node is configured, which is not enough:
+   * <ul>
+   *   <li>with -force, it might be offline</li>
+   *   <li>it might be a relay on which relay is disabled in the same command: it is still running as a relay,
+   *   and restarts at the same time as the active</li>
+   * </ul>
+   * In both cases, the stripe would be left without an active.
+   */
+  private void ensureActivesBecomingRelayCanFailover(Cluster cluster, Map<Endpoint, LogicalServerState> onlineNodes, Collection<Endpoint> nodesBecomingRelay) {
+    Set<String> becomingRelay = nodesBecomingRelay.stream().map(Endpoint::getNodeName).collect(Collectors.toSet());
+    Collection<String> cannotFailover = new TreeSet<>();
+    for (Endpoint endpoint : nodesBecomingRelay) {
+      if (!onlineNodes.get(endpoint).isActive()) {
+        continue;
+      }
+      Stripe stripe = cluster.getStripeByNodeName(endpoint.getNodeName()).get();
+      boolean hasPassiveToFailoverTo = onlineNodes.entrySet().stream()
+        .filter(e -> e.getValue().isPassive())
+        .map(e -> e.getKey().getNodeName())
+        .anyMatch(name -> stripe.containsNode(name) && !becomingRelay.contains(name));
+      if (!hasPassiveToFailoverTo) {
+        cannotFailover.add(endpoint.getNodeName());
+      }
+    }
+    if (!cannotFailover.isEmpty()) {
+      throw new IllegalStateException("Cannot enable relay on active node(s): " + toString(cannotFailover) + " because their stripe has no online passive node to fail over to. " +
+        "Please ensure a non-relay passive node is online in the stripe. " +
+        "If relay is being disabled on another node of the stripe, disable it first in a separate command.");
+    }
+  }
+
+  private void restartNodesForRelayConversion(Collection<Endpoint> endpoints) {
+    output.info("Performing automatic restart of nodes: {}. " +
+      "This change enables relay on these nodes, which must restart to become relays. " +
+      "An active node will fail over to a passive node of its stripe. " +
+      "If any node fails to restart, it will continue running with its previous configuration until restarted. " +
+      "Please verify the node status or restart manually.", toString(endpoints));
+    restartNodes(endpoints, EnumSet.of(RELAY));
   }
 
   /**

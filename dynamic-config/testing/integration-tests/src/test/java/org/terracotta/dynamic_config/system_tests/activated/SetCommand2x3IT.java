@@ -31,7 +31,9 @@ import static java.util.stream.Stream.concat;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.both;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertFalse;
 import static org.terracotta.angela.client.support.hamcrest.AngelaMatchers.containsOutput;
 import static org.terracotta.angela.client.support.hamcrest.AngelaMatchers.successful;
@@ -79,6 +81,24 @@ public class SetCommand2x3IT extends DynamicConfigIT {
         assertFalse(usingTopologyService(s, n, TopologyService::mustBeRestarted));
       }
     }
+  }
+
+  @Test
+  public void testSetRelayOnActiveRestartsItWithoutAutoRestart() {
+    int activeId = waitForActive(1);
+    waitForNPassives(1, 2);
+
+    String prefix = "stripe.1.node." + activeId;
+    assertThat(configTool("set", "-connect-to", "localhost:" + getNodePort(2, 1),
+        "-setting", prefix + ".relay=true",
+        "-setting", prefix + ".replica-hostname=localhost",
+        "-setting", prefix + ".replica-port=9410"),
+      allOf(is(successful()), containsOutput("Performing automatic restart of nodes:")));
+
+    // the active restarts as a relay and a passive takes over
+    waitForPassiveRelay(1, activeId);
+    assertThat(waitForActive(1), is(not(equalTo(activeId))));
+    waitForNPassives(1, 1);
   }
 
   @Test
