@@ -185,7 +185,7 @@ public abstract class ConfigurationMutationAction extends ConfigurationAction {
       // cluster is active, we need to run a nomad change and eventually a restart
       MultiSettingNomadChange changes = getNomadChanges(updatedCluster);
       ensureClusterIsReadyForChange(originalCluster, onlineNodes, requiresAllNodesAlive());
-      ensureActivesBecomingRelayCanFailover(originalCluster, onlineNodes, nodesBecomingRelay);
+      ensureActivesBecomingRelayCanFailover(originalCluster, updatedCluster, onlineNodes, nodesBecomingRelay);
       validateChangeOnRelayNodes(relayNodesToValidate, onlineRelayNodes, changes);
       output.info("Applying new configuration change(s) to activated nodes: {}", toString(onlineNodes.keySet()));
       runConfigurationChange(originalCluster, updatedCluster, onlineNodes, changes);
@@ -447,35 +447,36 @@ public abstract class ConfigurationMutationAction extends ConfigurationAction {
   }
 
   /**
-   * An active node on which relay is enabled fails over when it restarts, so its stripe must have an online passive
-   * that stays non-relay to take over. The cluster validator only ensures such a node is configured, which is not enough:
-   * <ul>
-   *   <li>with -force, it might be offline</li>
-   *   <li>it might be a relay on which relay is disabled in the same command: it is still running as a relay,
-   *   and restarts at the same time as the active</li>
-   * </ul>
-   * In both cases, the stripe would be left without an active.
+   * Prevents a configuration-induced outage or data loss when relay is enabled on an active node.
+   * <p>
+   * The active fails over when it restarts to become a relay. So for an active becoming a relay, its stripe in the new config
+   * must contain a node that was non-relay before the change and stays non-relay after it, to take over.
+   * <p>
+   * This rejects a swap: enabling relay on the active while disabling it on the other nodes of its stripe in the same command.
+   * I.e. with node A active and node B relay: {@code set A:relay=true B:relay=false}.
+   * The cluster validator accepts it since B becomes non-relay, but B is still running as a relay and restarts at the same
+   * time as A: no passive can take over and the stripe is left without an active. Relay must be disabled first in a separate command.
+   * <p>
+   * Without -force, the node taking over is an online passive (see ensureClusterIsReadyForChange).
+   * With -force, it might be offline: this is the responsibility of the user.
    */
-  private void ensureActivesBecomingRelayCanFailover(Cluster cluster, Map<Endpoint, LogicalServerState> onlineNodes, Collection<Endpoint> nodesBecomingRelay) {
-    Set<String> becomingRelay = nodesBecomingRelay.stream().map(Endpoint::getNodeName).collect(Collectors.toSet());
+  private void ensureActivesBecomingRelayCanFailover(Cluster originalCluster, Cluster updatedCluster, Map<Endpoint, LogicalServerState> onlineNodes, Collection<Endpoint> nodesBecomingRelay) {
     Collection<String> cannotFailover = new TreeSet<>();
     for (Endpoint endpoint : nodesBecomingRelay) {
       if (!onlineNodes.get(endpoint).isActive()) {
         continue;
       }
-      Stripe stripe = cluster.getStripeByNodeName(endpoint.getNodeName()).get();
-      boolean hasPassiveToFailoverTo = onlineNodes.entrySet().stream()
-        .filter(e -> e.getValue().isPassive())
-        .map(e -> e.getKey().getNodeName())
-        .anyMatch(name -> stripe.containsNode(name) && !becomingRelay.contains(name));
-      if (!hasPassiveToFailoverTo) {
+      Stripe stripe = updatedCluster.getStripeByNodeName(endpoint.getNodeName()).get();
+      boolean hasNodeToFailoverTo = stripe.getNodes().stream()
+        .filter(node -> !DisasterRecoveryMode.isRelay(node))
+        .anyMatch(node -> originalCluster.getNode(node.getUID()).map(n -> !DisasterRecoveryMode.isRelay(n)).orElse(false));
+      if (!hasNodeToFailoverTo) {
         cannotFailover.add(endpoint.getNodeName());
       }
     }
     if (!cannotFailover.isEmpty()) {
-      throw new IllegalStateException("Cannot enable relay on active node(s): " + toString(cannotFailover) + " because their stripe has no online passive node to fail over to. " +
-        "Please ensure a non-relay passive node is online in the stripe. " +
-        "If relay is being disabled on another node of the stripe, disable it first in a separate command.");
+      throw new IllegalStateException("Cannot enable relay on active node(s): " + toString(cannotFailover) + " while disabling relay on the other nodes of their stripe: " +
+        "no passive node would be able to take over. Please disable relay first in a separate command.");
     }
   }
 

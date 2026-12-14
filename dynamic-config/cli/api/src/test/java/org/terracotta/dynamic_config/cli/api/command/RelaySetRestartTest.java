@@ -73,9 +73,8 @@ import static org.terracotta.testing.ExceptionMatcher.throwing;
  */
 public class RelaySetRestartTest extends BaseTest {
 
-  private static final String CANNOT_FAILOVER_NODE1 = "Cannot enable relay on active node(s): node1 because their stripe has no online passive node to fail over to. " +
-    "Please ensure a non-relay passive node is online in the stripe. " +
-    "If relay is being disabled on another node of the stripe, disable it first in a separate command.";
+  private static final String CANNOT_FAILOVER_NODE1 = "Cannot enable relay on active node(s): node1 while disabling relay on the other nodes of their stripe: " +
+    "no passive node would be able to take over. Please disable relay first in a separate command.";
 
   @SuppressWarnings("unchecked")
   @Override
@@ -171,16 +170,17 @@ public class RelaySetRestartTest extends BaseTest {
   }
 
   @Test
-  public void test_set_relay_on_active_with_force_is_rejected_when_no_passive_can_take_over() {
-    // node2 is offline: the validator accepts the change since node2 stays non-relay, but nothing can take over from node1
+  public void test_set_relay_on_active_with_force_is_not_prevented_when_the_passive_is_offline() {
+    // with -force, ensuring that the passive which will take over from node1 is online is the responsibility of the user
     mockCluster(cluster1x2(), ACTIVE, UNREACHABLE);
 
     SetAction command = enableRelay("node1");
     command.setForce(true);
+    command.run();
 
-    assertThat(command::run, is(throwing(instanceOf(IllegalStateException.class)).andMessage(is(equalTo(CANNOT_FAILOVER_NODE1)))));
-    verify(nomadManager, never()).runConfigurationChange(any(), any(), any(), any());
-    verifyZeroInteractions(restartService);
+    verify(nomadManager).runConfigurationChange(any(), any(), any(), any());
+    verify(restartService).restartNodes(argThat(endpoints -> names(endpoints).equals(Set.of("node1"))), any(), eq(EnumSet.of(RELAY)));
+    verifyNoMoreInteractions(restartService);
   }
 
   @Test
@@ -192,6 +192,20 @@ public class RelaySetRestartTest extends BaseTest {
     mockCluster(cluster, ACTIVE, RELAY);
 
     SetAction command = createCommand("node1:relay=true", "node1:replica-hostname=replica-host", "node1:replica-port=9511", "node2:relay=false");
+
+    assertThat(command::run, is(throwing(instanceOf(IllegalStateException.class)).andMessage(is(equalTo(CANNOT_FAILOVER_NODE1)))));
+    verify(nomadManager, never()).runConfigurationChange(any(), any(), any(), any());
+    verifyZeroInteractions(restartService);
+  }
+
+  @Test
+  public void test_swapping_relay_from_relay_to_active_is_rejected_even_with_force() {
+    Cluster cluster = cluster1x2();
+    cluster.getNode(Testing.N_UIDS[2]).get().setRelay(true).setReplicaHostname("replica-host").setReplicaPort(9510);
+    mockCluster(cluster, ACTIVE, RELAY);
+
+    SetAction command = createCommand("node1:relay=true", "node1:replica-hostname=replica-host", "node1:replica-port=9511", "node2:relay=false");
+    command.setForce(true);
 
     assertThat(command::run, is(throwing(instanceOf(IllegalStateException.class)).andMessage(is(equalTo(CANNOT_FAILOVER_NODE1)))));
     verify(nomadManager, never()).runConfigurationChange(any(), any(), any(), any());
@@ -211,17 +225,6 @@ public class RelaySetRestartTest extends BaseTest {
     verify(restartService).restartNodes(argThat(endpoints -> names(endpoints).equals(Set.of("node1"))), any(), eq(EnumSet.of(RELAY)));
     verify(restartService).restartNodesIfPassives(argThat(endpoints -> names(endpoints).equals(Set.of("node3"))), any(), any());
     verifyNoMoreInteractions(restartService);
-  }
-
-  @Test
-  public void test_set_relay_on_active_with_force_is_allowed_when_a_passive_can_take_over() {
-    mockCluster(cluster1x3(), ACTIVE, UNREACHABLE, PASSIVE);
-
-    SetAction command = enableRelay("node1");
-    command.setForce(true);
-    command.run();
-
-    verify(restartService).restartNodes(argThat(endpoints -> names(endpoints).equals(Set.of("node1"))), any(), eq(EnumSet.of(RELAY)));
   }
 
   @Test
